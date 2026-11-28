@@ -50,6 +50,19 @@ type pduSessionEstablishmentAccept struct {
 	sd      [3]uint8
 }
 
+// pduSessionContext owns the result and data-plane resources of one session.
+// The NAS security context and control-plane connection remain on Ue.
+type pduSessionContext struct {
+	pduSessionEstablishmentAccept
+	ueTunnelDeviceName string
+	ueTunnelDevice     *water.Interface
+	ranDataPlaneConn   net.Conn
+	dcRanDataPlaneConn net.Conn
+	readFromTun        chan []byte
+	readFromRan        chan []byte
+	specifiedFlow      []string
+}
+
 type dcRanDataPlane struct {
 	ip   string
 	port int
@@ -60,7 +73,6 @@ type nrdc struct {
 	dcRanDataPlane
 	dcLocalDataPlaneIp   string
 	dcLocalDataPlanePort int
-	specifiedFlow        []string
 	rwLock               sync.RWMutex
 }
 
@@ -71,10 +83,9 @@ type Ue struct {
 
 	ranControlPlanePort int
 	ranDataPlanePort    int
+	ranDataPlanePort2   int
 
 	ranControlPlaneConn net.Conn
-	ranDataPlaneConn    net.Conn
-	dcRanDataPlaneConn  net.Conn
 
 	mcc  string
 	mnc  string
@@ -89,14 +100,8 @@ type Ue struct {
 
 	nrdc
 
-	ueTunnelDeviceName string
-	ignoreSetupTunnel  bool
-	ueTunnelDevice     *water.Interface
-
-	readFromTun chan []byte
-	readFromRan chan []byte
-
-	pduSessionEstablishmentAccept
+	ignoreSetupTunnel bool
+	pduSessions       map[uint8]*pduSessionContext
 
 	*logger.UeLogger
 }
@@ -146,6 +151,7 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 
 		ranControlPlanePort: config.Ue.RanControlPlanePort,
 		ranDataPlanePort:    config.Ue.RanDataPlanePort,
+		ranDataPlanePort2:   config.Ue.RanDataPlanePort2,
 
 		mcc:  config.Ue.PlmnId.Mcc,
 		mnc:  config.Ue.PlmnId.Mnc,
@@ -189,18 +195,24 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 			},
 			dcLocalDataPlaneIp:   config.Ue.Nrdc.DcLocalDataPlaneIp,
 			dcLocalDataPlanePort: config.Ue.RanControlPlanePort,
-			specifiedFlow:        make([]string, 0),
 			rwLock:               sync.RWMutex{},
 		},
 
-		ueTunnelDeviceName: config.Ue.UeTunnelDevice,
-		ignoreSetupTunnel:  config.Ue.IgnoreSetupTunnel,
+		ignoreSetupTunnel: config.Ue.IgnoreSetupTunnel,
+		pduSessions: map[uint8]*pduSessionContext{
+			constant.PDU_SESSION_ID: {
+				ueTunnelDeviceName: config.Ue.UeTunnelDevice,
+			},
+			// Reserved state only; the second session is not established yet.
+			constant.PDU_SESSION_ID2: {},
+		},
 
 		UeLogger: logger,
 	}
 }
 
 func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) error {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	u.UeLog.Infof("Starting UE: imsi-%s", u.supi)
 
 	if err := u.connectToRanControlPlane(); err != nil {
@@ -234,7 +246,7 @@ func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) error {
 
 	if err := u.setupTunnelDevice(); err != nil {
 		u.UeLog.Errorf("Error setting up tunnel device: %v", err)
-		if err := u.ranDataPlaneConn.Close(); err != nil {
+		if err := session.ranDataPlaneConn.Close(); err != nil {
 			u.UeLog.Errorf("Error closing RAN connection: %v", err)
 		}
 		if err := u.ranControlPlaneConn.Close(); err != nil {
@@ -254,6 +266,7 @@ func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) error {
 }
 
 func (u *Ue) Stop() {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	u.UeLog.Infof("Stopping UE: imsi-%s", u.supi)
 
 	if err := u.processUeDeregistration(); err != nil {
@@ -264,12 +277,12 @@ func (u *Ue) Stop() {
 		u.UeLog.Errorf("Error cleaning up tunnel device: %v", err)
 	}
 
-	if err := u.ranDataPlaneConn.Close(); err != nil {
+	if err := session.ranDataPlaneConn.Close(); err != nil {
 		u.UeLog.Errorf("Error closing RAN connection: %v", err)
 	}
 
 	if u.isNrdcEnabled() {
-		if err := u.dcRanDataPlaneConn.Close(); err != nil {
+		if err := session.dcRanDataPlaneConn.Close(); err != nil {
 			u.UeLog.Errorf("Error closing DC RAN connection: %v", err)
 		}
 	}
@@ -300,6 +313,7 @@ func (u *Ue) connectToRanControlPlane() error {
 }
 
 func (u *Ue) connectToRanDataPlane() error {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	u.RanLog.Infoln("Connecting to RAN data plane")
 
 	u.RanLog.Tracef("RAN data plane address: %s:%d", u.ranDataPlaneIp, u.ranDataPlanePort)
@@ -308,10 +322,10 @@ func (u *Ue) connectToRanDataPlane() error {
 	if err != nil {
 		return err
 	}
-	u.ranDataPlaneConn = conn
+	session.ranDataPlaneConn = conn
 	u.RanLog.Debugln("Dial UDP to RAN data plane success")
 
-	_, err = u.ranDataPlaneConn.Write([]byte(constant.UE_DATA_PLANE_INITIAL_PACKET + " " + constant.UE_IMSI_PREFIX + u.supi))
+	_, err = session.ranDataPlaneConn.Write([]byte(constant.UE_DATA_PLANE_INITIAL_PACKET + " " + constant.UE_IMSI_PREFIX + u.supi))
 	if err != nil {
 		return fmt.Errorf("error send initial packet: %+v", err)
 	}
@@ -322,10 +336,10 @@ func (u *Ue) connectToRanDataPlane() error {
 		if err != nil {
 			return err
 		}
-		u.dcRanDataPlaneConn = conn
+		session.dcRanDataPlaneConn = conn
 		u.RanLog.Debugln("Dial UDP to DC RAN data plane success")
 
-		_, err = u.dcRanDataPlaneConn.Write([]byte(constant.UE_DATA_PLANE_INITIAL_PACKET + " " + constant.UE_IMSI_PREFIX + u.supi))
+		_, err = session.dcRanDataPlaneConn.Write([]byte(constant.UE_DATA_PLANE_INITIAL_PACKET + " " + constant.UE_IMSI_PREFIX + u.supi))
 		if err != nil {
 			return fmt.Errorf("error send initial packet: %+v", err)
 		}
@@ -638,6 +652,7 @@ func (u *Ue) processUeDeregistration() error {
 }
 
 func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(dlNasTransport *message.DLNASTransport) error {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	gsmMessage, err := getNasPduFromNasPduSessionEstablishmentAccept(dlNasTransport)
 	if err != nil {
 		return fmt.Errorf("error get nas pdu from nas pdu session establishment accept: %+v", err)
@@ -648,32 +663,32 @@ func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(dlNasTrans
 	case *message.PDUSessEstAccept:
 		if pduSessionEstablishmentAccept.PDUAddr != nil {
 			pduAddress := pduSessionEstablishmentAccept.PDUAddr.IPv4
-			u.pduSessionEstablishmentAccept.ueIp = fmt.Sprintf("%d.%d.%d.%d", pduAddress[0], pduAddress[1], pduAddress[2], pduAddress[3])
+			session.pduSessionEstablishmentAccept.ueIp = fmt.Sprintf("%d.%d.%d.%d", pduAddress[0], pduAddress[1], pduAddress[2], pduAddress[3])
 		}
-		u.PduLog.Infof("PDU session UE IP: %s", u.pduSessionEstablishmentAccept.ueIp)
+		u.PduLog.Infof("PDU session UE IP: %s", session.pduSessionEstablishmentAccept.ueIp)
 
 		if pduSessionEstablishmentAccept.AuthoQosRules != nil {
 			qosRuleBytes, err := pduSessionEstablishmentAccept.AuthoQosRules.MarshalBinary()
 			if err != nil {
 				return fmt.Errorf("error marshal authorized qos rules: %+v", err)
 			}
-			u.pduSessionEstablishmentAccept.qosRule = qosRuleBytes
+			session.pduSessionEstablishmentAccept.qosRule = qosRuleBytes
 		}
-		u.nrdc.specifiedFlow = append(u.nrdc.specifiedFlow, util.GetQosRule(u.pduSessionEstablishmentAccept.qosRule, u.UeLogger)...)
-		u.PduLog.Infof("PDU session QoS rule: %+v", u.nrdc.specifiedFlow)
+		session.specifiedFlow = append(session.specifiedFlow, util.GetQosRule(session.pduSessionEstablishmentAccept.qosRule, u.UeLogger)...)
+		u.PduLog.Infof("PDU session QoS rule: %+v", session.specifiedFlow)
 
 		if pduSessionEstablishmentAccept.DNN != nil {
-			u.pduSessionEstablishmentAccept.dnn = pduSessionEstablishmentAccept.DNN.Value
+			session.pduSessionEstablishmentAccept.dnn = pduSessionEstablishmentAccept.DNN.Value
 		}
-		u.PduLog.Infof("PDU session DNN: %s", u.pduSessionEstablishmentAccept.dnn)
+		u.PduLog.Infof("PDU session DNN: %s", session.pduSessionEstablishmentAccept.dnn)
 
 		if pduSessionEstablishmentAccept.SNSSAI != nil {
-			u.pduSessionEstablishmentAccept.sst = pduSessionEstablishmentAccept.SNSSAI.SST
+			session.pduSessionEstablishmentAccept.sst = pduSessionEstablishmentAccept.SNSSAI.SST
 			if sd, err := hex.DecodeString(pduSessionEstablishmentAccept.SNSSAI.SD); err == nil {
-				copy(u.pduSessionEstablishmentAccept.sd[:], sd)
+				copy(session.pduSessionEstablishmentAccept.sd[:], sd)
 			}
 		}
-		u.PduLog.Infof("PDU session SNSSAI, sst: %d, sd: %s", u.pduSessionEstablishmentAccept.sst, fmt.Sprintf("%x%x%x", u.pduSessionEstablishmentAccept.sd[0], u.pduSessionEstablishmentAccept.sd[1], u.pduSessionEstablishmentAccept.sd[2]))
+		u.PduLog.Infof("PDU session SNSSAI, sst: %d, sd: %s", session.pduSessionEstablishmentAccept.sst, fmt.Sprintf("%x%x%x", session.pduSessionEstablishmentAccept.sd[0], session.pduSessionEstablishmentAccept.sd[1], session.pduSessionEstablishmentAccept.sd[2]))
 	case *message.PDUSessRelCmd:
 		return fmt.Errorf("not implemented: PDUSessionReleaseCommand")
 	case *message.PDUSessEstRej:
@@ -727,6 +742,7 @@ STOP_WAITING:
 }
 
 func (u *Ue) setupTunnelDevice() error {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	u.TunLog.Infoln("Setting up UE tunnel device")
 
 	if u.ignoreSetupTunnel {
@@ -734,20 +750,20 @@ func (u *Ue) setupTunnelDevice() error {
 		return nil
 	}
 
-	waterInterface, err := bringUpUeTunnelDevice(u.ueTunnelDeviceName, u.ueIp)
+	waterInterface, err := bringUpUeTunnelDevice(session.ueTunnelDeviceName, session.ueIp)
 	if err != nil {
 		return fmt.Errorf("error bring up ue tunnel device: %+v", err)
 	}
 	u.TunLog.Debugln("Bring up ue tunnel device success")
 
-	u.ueTunnelDevice = waterInterface
+	session.ueTunnelDevice = waterInterface
 
 	// go routine for read data from TUN
-	u.readFromTun = make(chan []byte)
+	session.readFromTun = make(chan []byte)
 	go func() {
 		buffer := make([]byte, 4096)
 		for {
-			n, err := u.ueTunnelDevice.Read(buffer)
+			n, err := session.ueTunnelDevice.Read(buffer)
 			if err != nil {
 				u.TunLog.Errorf("Error read from ue tunnel device: %+v", err)
 				return
@@ -759,17 +775,17 @@ func (u *Ue) setupTunnelDevice() error {
 
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
-			u.readFromTun <- tmp
+			session.readFromTun <- tmp
 		}
 	}()
 	u.TunLog.Debugln("Read from TUN started")
 
 	// go routing for read data from RAN
-	u.readFromRan = make(chan []byte, 2)
+	session.readFromRan = make(chan []byte, 2)
 	go func() {
 		buffer := make([]byte, 4096)
 		for {
-			n, err := u.ranDataPlaneConn.Read(buffer)
+			n, err := session.ranDataPlaneConn.Read(buffer)
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 					u.TunLog.Debugln("RAN data plane connection closed")
@@ -781,7 +797,7 @@ func (u *Ue) setupTunnelDevice() error {
 
 			tmp := make([]byte, n)
 			copy(tmp, buffer[:n])
-			u.readFromRan <- tmp
+			session.readFromRan <- tmp
 		}
 	}()
 	u.TunLog.Debugln("Read from RAN started")
@@ -790,7 +806,7 @@ func (u *Ue) setupTunnelDevice() error {
 		go func() {
 			buffer := make([]byte, 4096)
 			for {
-				n, err := u.dcRanDataPlaneConn.Read(buffer)
+				n, err := session.dcRanDataPlaneConn.Read(buffer)
 				if err != nil {
 					if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 						u.TunLog.Debugln("DC RAN data plane connection closed")
@@ -801,17 +817,18 @@ func (u *Ue) setupTunnelDevice() error {
 
 				tmp := make([]byte, n)
 				copy(tmp, buffer[:n])
-				u.readFromRan <- tmp
+				session.readFromRan <- tmp
 			}
 		}()
 		u.TunLog.Debugln("Read from DC RAN data plane started")
 	}
 
-	u.TunLog.Infof("UE tunnel device setup as %s", u.ueTunnelDeviceName)
+	u.TunLog.Infof("UE tunnel device setup as %s", session.ueTunnelDeviceName)
 	return nil
 }
 
 func (u *Ue) cleanUpTunnelDevice() error {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	u.TunLog.Infoln("Cleaning up UE tunnel device")
 
 	if u.ignoreSetupTunnel {
@@ -819,10 +836,10 @@ func (u *Ue) cleanUpTunnelDevice() error {
 		return nil
 	}
 
-	close(u.readFromTun)
-	close(u.readFromRan)
+	close(session.readFromTun)
+	close(session.readFromRan)
 
-	if err := bringDownUeTunnelDevice(u.ueTunnelDeviceName); err != nil {
+	if err := bringDownUeTunnelDevice(session.ueTunnelDeviceName); err != nil {
 		return fmt.Errorf("error bring down ue tunnel device: %+v", err)
 	}
 	u.TunLog.Debugln("Bring down ue tunnel device success")
@@ -832,6 +849,7 @@ func (u *Ue) cleanUpTunnelDevice() error {
 }
 
 func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	wg.Add(1)
 
 	// forward data from TUN to RAN and RAN to TUN
@@ -839,9 +857,9 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 		select {
 		case <-ctx.Done():
 			goto HANDLE_DATA_PLANE_FINISH
-		case buffer := <-u.readFromTun:
+		case buffer := <-session.readFromTun:
 			if !u.isNrdcEnabled() {
-				n, err := u.ranDataPlaneConn.Write(buffer)
+				n, err := session.ranDataPlaneConn.Write(buffer)
 				if err != nil {
 					if errors.Is(err, net.ErrClosed) {
 						goto HANDLE_DATA_PLANE_FINISH
@@ -850,8 +868,8 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 				}
 				u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, buffer[:n])
 			} else {
-				if util.IsIpInSpecifiedFlow(buffer, u.nrdc.specifiedFlow) {
-					n, err := u.dcRanDataPlaneConn.Write(buffer)
+				if util.IsIpInSpecifiedFlow(buffer, session.specifiedFlow) {
+					n, err := session.dcRanDataPlaneConn.Write(buffer)
 					if err != nil {
 						if errors.Is(err, net.ErrClosed) {
 							goto HANDLE_DATA_PLANE_FINISH
@@ -860,7 +878,7 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 					}
 					u.RanLog.Tracef("Sent %d bytes of data to DC RAN: %+v", n, buffer[:n])
 				} else {
-					n, err := u.ranDataPlaneConn.Write(buffer)
+					n, err := session.ranDataPlaneConn.Write(buffer)
 					if err != nil {
 						if errors.Is(err, net.ErrClosed) {
 							goto HANDLE_DATA_PLANE_FINISH
@@ -870,8 +888,8 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 					u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, buffer[:n])
 				}
 			}
-		case buffer := <-u.readFromRan:
-			n, err := u.ueTunnelDevice.Write(buffer)
+		case buffer := <-session.readFromRan:
+			n, err := session.ueTunnelDevice.Write(buffer)
 			if err != nil {
 				u.TunLog.Warnf("Error write to ue tunnel device: %+v", err)
 			}
@@ -884,6 +902,7 @@ HANDLE_DATA_PLANE_FINISH:
 }
 
 func (u *Ue) updateDataPlane() {
+	session := u.pduSessions[constant.PDU_SESSION_ID]
 	u.TunLog.Infoln("Updating data plane")
 
 	u.rwLock.Lock()
@@ -895,9 +914,9 @@ func (u *Ue) updateDataPlane() {
 			u.TunLog.Errorf("Error connect to dc ran data plane: %+v", err)
 			return
 		}
-		u.dcRanDataPlaneConn = conn
+		session.dcRanDataPlaneConn = conn
 
-		_, err = u.dcRanDataPlaneConn.Write([]byte(constant.UE_DATA_PLANE_INITIAL_PACKET + " " + constant.UE_IMSI_PREFIX + u.supi))
+		_, err = session.dcRanDataPlaneConn.Write([]byte(constant.UE_DATA_PLANE_INITIAL_PACKET + " " + constant.UE_IMSI_PREFIX + u.supi))
 		if err != nil {
 			u.TunLog.Errorf("Error send initial packet: %+v", err)
 			return
@@ -907,7 +926,7 @@ func (u *Ue) updateDataPlane() {
 		go func() {
 			buffer := make([]byte, 4096)
 			for {
-				n, err := u.dcRanDataPlaneConn.Read(buffer)
+				n, err := session.dcRanDataPlaneConn.Read(buffer)
 				if err != nil {
 					if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 						u.TunLog.Debugln("DC RAN data plane connection closed")
@@ -918,7 +937,7 @@ func (u *Ue) updateDataPlane() {
 
 				tmp := make([]byte, n)
 				copy(tmp, buffer[:n])
-				u.readFromRan <- tmp
+				session.readFromRan <- tmp
 			}
 		}()
 		u.TunLog.Debugln("Read from DC RAN data plane started")
@@ -926,7 +945,7 @@ func (u *Ue) updateDataPlane() {
 		u.nrdc.enable = true
 		u.TunLog.Infoln("Data plane is updated to NRDC mode")
 	} else {
-		if err := u.dcRanDataPlaneConn.Close(); err != nil {
+		if err := session.dcRanDataPlaneConn.Close(); err != nil {
 			u.UeLog.Errorf("Error closing DC RAN connection: %v", err)
 		}
 
@@ -936,11 +955,13 @@ func (u *Ue) updateDataPlane() {
 }
 
 func (u *Ue) GetRanDataPlaneConn() net.Conn {
-	return u.ranDataPlaneConn
+	session := u.pduSessions[constant.PDU_SESSION_ID]
+	return session.ranDataPlaneConn
 }
 
 func (u *Ue) GetUeIp() string {
-	return u.pduSessionEstablishmentAccept.ueIp
+	session := u.pduSessions[constant.PDU_SESSION_ID]
+	return session.pduSessionEstablishmentAccept.ueIp
 }
 
 func (u *Ue) get5GmmCapability() *ie.Capability5GMM {
