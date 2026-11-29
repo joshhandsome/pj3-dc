@@ -150,6 +150,16 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, msg *message.P
 		g.NgapLog.Errorf("Error pdu session resource setup: missing mandatory IE")
 		return
 	}
+	// UE setup is sequential, with one requested session in each exchange.
+	if len(msg.PDUSessionResourceSetupListSUReq.List) != 1 || msg.PDUSessionResourceSetupListSUReq.List[0].PDUSessionID == nil {
+		g.NgapLog.Errorf("Error pdu session resource setup: expected one session ID")
+		return
+	}
+	sessionID := msg.PDUSessionResourceSetupListSUReq.List[0].PDUSessionID.Value
+	if sessionID < 1 || sessionID > 15 {
+		g.NgapLog.Errorf("Error pdu session resource setup: invalid session ID %d", sessionID)
+		return
+	}
 
 	amfUeNgapId := msg.AMFUENGAPID.Value
 	ranUeNgapId := msg.RANUENGAPID.Value
@@ -188,13 +198,19 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, msg *message.P
 		return
 	}
 
+	session := ranUe.GetPduSession(uint8(sessionID))
+	if session == nil || len(session.GetDlTeid()) != 4 {
+		g.NgapLog.Errorf("Error pdu session resource setup: session %d is not pending", sessionID)
+		return
+	}
+
 	if pduSessionResourceSetupRequestTransfer.ProtocolIEs != nil {
 		for _, item := range pduSessionResourceSetupRequestTransfer.ProtocolIEs.List {
 			if item.ULNGUUPTNLInformation == nil {
 				continue
 			}
 			if gtpTunnel, ok := item.ULNGUUPTNLInformation.Choice.(*ie.GTPTunnel); ok && gtpTunnel.GTPTEID != nil {
-				ranUe.SetUlTeid(gtpTunnel.GTPTEID.Value)
+				session.SetUlTeid(gtpTunnel.GTPTEID.Value)
 			}
 		}
 	}
@@ -217,7 +233,7 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, msg *message.P
 	g.NgapLog.Tracef("Sent %d bytes of pdu session resource setup NASPDU to UE", n)
 	g.NgapLog.Debugln("Send pdu session resource setup NASPDU to UE")
 
-	ngapPduSessionResourceSetupResponseTransfer, err := getPduSessionResourceSetupResponseTransfer(ranUe.GetDlTeid(), g.ranN3Ip, 1, g.staticNrdc, qosFlowPerTNLInformationItem)
+	ngapPduSessionResourceSetupResponseTransfer, err := getPduSessionResourceSetupResponseTransfer(session.GetDlTeid(), g.ranN3Ip, 1, g.staticNrdc, qosFlowPerTNLInformationItem)
 	if err != nil {
 		g.NgapLog.Errorf("Error get pdu session resource setup response transfer: %v", err)
 		return
@@ -239,7 +255,7 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, msg *message.P
 	g.NgapLog.Tracef("Sent %d bytes of pdu session resource setup response to AMF", n)
 	g.NgapLog.Debugln("Send pdu session resource setup response to AMF")
 
-	ranUe.GetPduSessionEstablishmentCompleteChan() <- struct{}{}
+	session.completeSetup(nil)
 }
 
 func (d *ngapDispatcher) ueContextReleaseProcessor(g *Gnb, msg *message.UEContextReleaseCommand) {

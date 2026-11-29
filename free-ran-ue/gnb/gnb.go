@@ -504,12 +504,20 @@ func (g *Gnb) setupN1(ranUe *RanUe) error {
 		return fmt.Errorf("error process ue initialization: %v", err)
 	}
 
-	// pdu session establishment
-	ranUe.SetDlTeid(g.teidGenerator.AllocateTeid())
-	if err := g.processUePduSessionEstablishment(ranUe); err != nil {
-		return err
+	// Match the UE's sequential setup exchanges on the shared NAS connection.
+	for _, sessionID := range []uint8{constant.PDU_SESSION_ID, constant.PDU_SESSION_ID2} {
+		session := ranUe.GetPduSession(sessionID)
+		session.SetDlTeid(g.teidGenerator.AllocateTeid())
+		if len(session.GetDlTeid()) != 4 {
+			return fmt.Errorf("cannot allocate DL TEID for PDU session %d", sessionID)
+		}
+		if err := g.processUePduSessionEstablishment(ranUe, sessionID); err != nil {
+			return err
+		}
 	}
 
+	// The existing data-plane handshake still identifies only the first session.
+	// Binding both sessions to their own sockets is handled separately.
 	g.dlTeidToUe.Store(hex.EncodeToString(ranUe.GetDlTeid()), ranUe)
 	g.GtpLog.Debugf("Stored RAN UE %s with DL TEID %s to dlTeidToUe", ranUe.GetMobileIdentityIMSI(), hex.EncodeToString(ranUe.GetDlTeid()))
 
@@ -605,6 +613,13 @@ func (g *Gnb) handleRanConnection(ctx context.Context, ranUe *RanUe) {
 			g.RanLog.Errorf("Error closing UE connection: %v", err)
 		}
 		g.RanLog.Infof("Closed UE connection from: %v", ranUe.GetN1Conn().RemoteAddr())
+		for _, session := range ranUe.pduSessions {
+			g.dlTeidToUe.Delete(hex.EncodeToString(session.GetDlTeid()))
+			if address := session.GetDataPlaneAddress(); address != nil {
+				g.addressToUe.Delete(address.String())
+			}
+		}
+		g.imsiTodlTeidAndUeType.Delete(ranUe.GetMobileIdentityIMSI())
 		ranUe.Release(g.ranUeNgapIdGenerator, g.teidGenerator)
 		g.ranUeConns.Delete(ranUe.GetRanUeId())
 	}()
@@ -811,8 +826,12 @@ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
 	return nil
 }
 
-func (g *Gnb) processUePduSessionEstablishment(ranUe *RanUe) error {
-	g.NgapLog.Infof("Processing UE %s PDU session establishment", ranUe.GetMobileIdentityIMSI())
+func (g *Gnb) processUePduSessionEstablishment(ranUe *RanUe, sessionID uint8) error {
+	session := ranUe.GetPduSession(sessionID)
+	if session == nil {
+		return fmt.Errorf("PDU session %d has no RAN context", sessionID)
+	}
+	g.NgapLog.Infof("Processing UE %s PDU session %d establishment", ranUe.GetMobileIdentityIMSI(), sessionID)
 
 	// receive pdu session establishment request from UE and send to AMF
 	pduSessionEstablishmentRequest := make([]byte, 1024)
@@ -838,8 +857,10 @@ func (g *Gnb) processUePduSessionEstablishment(ranUe *RanUe) error {
 
 	// wait dispatcher to receive ngap pdu session resource setup request from AMF
 
-	<-ranUe.GetPduSessionEstablishmentCompleteChan()
-	g.NgapLog.Infof("UE %s PDU session establishment completed", ranUe.GetMobileIdentityIMSI())
+	if err := <-session.setupResult; err != nil {
+		return fmt.Errorf("PDU session %d establishment failed: %w", sessionID, err)
+	}
+	g.NgapLog.Infof("UE %s PDU session %d establishment completed", ranUe.GetMobileIdentityIMSI(), sessionID)
 	return nil
 }
 
