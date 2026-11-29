@@ -203,7 +203,7 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 			constant.PDU_SESSION_ID: {
 				ueTunnelDeviceName: config.Ue.UeTunnelDevice,
 			},
-			// Reserved state only; the second session is not established yet.
+			// Data-plane resources are initialized separately from establishment.
 			constant.PDU_SESSION_ID2: {},
 		},
 
@@ -228,7 +228,7 @@ func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) error {
 		return err
 	}
 
-	if err := u.processPduSessionEstablishment(); err != nil {
+	if err := u.processPduSessionsEstablishment(); err != nil {
 		u.UeLog.Errorf("Error processing PDU session establishment: %v", err)
 		if err := u.ranControlPlaneConn.Close(); err != nil {
 			u.UeLog.Errorf("Error closing RAN connection: %v", err)
@@ -548,17 +548,31 @@ func (u *Ue) processUeRegistration() error {
 	return nil
 }
 
-func (u *Ue) processPduSessionEstablishment() error {
-	u.PduLog.Infoln("Processing PDU session establishment")
+func (u *Ue) processPduSessionsEstablishment() error {
+	// Share one NAS connection and security context; finish each exchange before
+	// sending the next request so readers cannot consume another session's reply.
+	for _, sessionID := range []uint8{constant.PDU_SESSION_ID, constant.PDU_SESSION_ID2} {
+		if err := u.processPduSessionEstablishment(sessionID); err != nil {
+			return fmt.Errorf("PDU session %d establishment failed: %w", sessionID, err)
+		}
+	}
+	return nil
+}
+
+func (u *Ue) processPduSessionEstablishment(sessionID uint8) error {
+	if u.pduSessions[sessionID] == nil {
+		return fmt.Errorf("PDU session %d has no context", sessionID)
+	}
+	u.PduLog.Infof("Processing PDU session %d establishment", sessionID)
 
 	// send pdu session establishment request
-	pduSessionEstablishmentRequest, err := getPduSessionEstablishmentRequest(constant.PDU_SESSION_ID)
+	pduSessionEstablishmentRequest, err := getPduSessionEstablishmentRequest(sessionID)
 	if err != nil {
 		return fmt.Errorf("error get pdu session establishment request: %+v", err)
 	}
 	u.NasLog.Tracef("PDU session establishment request: %+v", pduSessionEstablishmentRequest)
 
-	ulNasTransportPduSessionEstablishmentRequest := getUlNasTransportMessage(pduSessionEstablishmentRequest, constant.PDU_SESSION_ID, ie.ReqType_InitialReq, u.pduSession.dnn, u.pduSession.sNssai)
+	ulNasTransportPduSessionEstablishmentRequest := getUlNasTransportMessage(pduSessionEstablishmentRequest, sessionID, ie.ReqType_InitialReq, u.pduSession.dnn, u.pduSession.sNssai)
 	u.NasLog.Tracef("UL NAS transport pdu session establishment request: %+v", ulNasTransportPduSessionEstablishmentRequest)
 
 	encodedUlNasTransportPduSessionEstablishmentRequest, err := nasEncode(ulNasTransportPduSessionEstablishmentRequest, u.secCtx, message.SecHdrTypeIntegrityProtectedAndCiphered)
@@ -594,11 +608,11 @@ func (u *Ue) processPduSessionEstablishment() error {
 	u.NasLog.Debugln("Receive NAS PDU Session Establishment Accept from RAN")
 
 	// store ue information
-	if err := u.extractUeInformationFromNasPduSessionEstablishmentAccept(dlNasTransport); err != nil {
+	if err := u.extractUeInformationFromNasPduSessionEstablishmentAccept(sessionID, dlNasTransport); err != nil {
 		return fmt.Errorf("error extract ue information from nas pdu session establishment accept: %+v", err)
 	}
 
-	u.PduLog.Infof("UE %s PDU session establishment complete", u.supi)
+	u.PduLog.Infof("UE %s PDU session %d establishment complete", u.supi, sessionID)
 	return nil
 }
 
@@ -651,11 +665,23 @@ func (u *Ue) processUeDeregistration() error {
 	return nil
 }
 
-func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(dlNasTransport *message.DLNASTransport) error {
-	session := u.pduSessions[constant.PDU_SESSION_ID]
+func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(sessionID uint8, dlNasTransport *message.DLNASTransport) error {
+	session := u.pduSessions[sessionID]
+	if session == nil {
+		return fmt.Errorf("PDU session %d has no context", sessionID)
+	}
+	if dlNasTransport == nil {
+		return errors.New("missing DL NAS transport")
+	}
+	if dlNasTransport.PDUSessID != nil && dlNasTransport.PDUSessID.Value != sessionID {
+		return fmt.Errorf("DL NAS transport PDU session ID %d, expected %d", dlNasTransport.PDUSessID.Value, sessionID)
+	}
 	gsmMessage, err := getNasPduFromNasPduSessionEstablishmentAccept(dlNasTransport)
 	if err != nil {
 		return fmt.Errorf("error get nas pdu from nas pdu session establishment accept: %+v", err)
+	}
+	if gsmMessage.PDUSessionID() != sessionID {
+		return fmt.Errorf("NAS SM PDU session ID %d, expected %d", gsmMessage.PDUSessionID(), sessionID)
 	}
 	u.NasLog.Tracef("NAS message: %+v", gsmMessage)
 
