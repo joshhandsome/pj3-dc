@@ -3,6 +3,7 @@ package gnb
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 
@@ -122,6 +123,23 @@ func (s *ranPduSession) completeSetup(err error) {
 
 func (r *RanUe) GetPduSession(sessionID uint8) *ranPduSession {
 	return r.pduSessions[sessionID]
+}
+
+func (s *ranPduSession) isEstablished() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.established
+}
+
+func (r *RanUe) GetEstablishedPduSessionIDs() []int64 {
+	var ids []int64
+	for sessionID, session := range r.pduSessions {
+		if session.isEstablished() {
+			ids = append(ids, int64(sessionID))
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 func NewRanUe(n1Conn net.Conn, ranUeNgapIdGenerator *RanUeNgapIdGenerator) *RanUe {

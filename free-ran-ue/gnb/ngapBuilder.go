@@ -222,6 +222,15 @@ func getPduSessionResourceSetupResponseTransfer(dlTeid []byte, ranN3Ip string, q
 func buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId int64, pduSessionResourceSetupResponseTransferMessage []byte) *message.PDUSessionResourceSetupResponse {
 	transfer := aper.OctetString(pduSessionResourceSetupResponseTransferMessage)
 
+	return buildPduSessionResourceSetupResponseItems(amfUeNgapId, ranUeNgapId, []ie.PDUSessionResourceSetupItemSURes{
+		{
+			PDUSessionID:                            &ie.PDUSessionID{Value: pduSessionId},
+			PDUSessionResourceSetupResponseTransfer: &transfer,
+		},
+	})
+}
+
+func buildPduSessionResourceSetupResponseItems(amfUeNgapId, ranUeNgapId int64, items []ie.PDUSessionResourceSetupItemSURes) *message.PDUSessionResourceSetupResponse {
 	return &message.PDUSessionResourceSetupResponse{
 		AMFUENGAPID: &ie.AMFUENGAPID{
 			Value: amfUeNgapId,
@@ -230,14 +239,7 @@ func buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId
 			Value: ranUeNgapId,
 		},
 		PDUSessionResourceSetupListSURes: &ie.PDUSessionResourceSetupListSURes{
-			List: []ie.PDUSessionResourceSetupItemSURes{
-				{
-					PDUSessionID: &ie.PDUSessionID{
-						Value: pduSessionId,
-					},
-					PDUSessionResourceSetupResponseTransfer: &transfer,
-				},
-			},
+			List: items,
 		},
 	}
 }
