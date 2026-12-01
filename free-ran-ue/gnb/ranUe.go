@@ -53,9 +53,11 @@ type RanUe struct {
 	// The session map is initialized once; each session owns its tunnel state.
 	pduSessions map[uint8]*ranPduSession
 	n1Conn      net.Conn
+	done        chan struct{}
+	stopOnce    sync.Once
+	procedureMu sync.Mutex
 
-	ueContextReleaseCompleteChan           chan struct{}
-	pduSessionModifyIndicationCompleteChan chan struct{}
+	ueContextReleaseCompleteChan chan struct{}
 
 	nrdcIndicator    bool
 	nrdcIndicatorMtx sync.Mutex
@@ -70,6 +72,10 @@ type ranPduSession struct {
 	established      bool
 	secondary        bool
 	setupResult      chan error
+	setupStarted     bool
+	setupClaimed     bool
+	setupFinished    bool
+	released         bool
 }
 
 func newRanPduSession() *ranPduSession {
@@ -139,12 +145,36 @@ func (s *ranPduSession) SetDataPlaneServer(server *net.UDPConn) {
 func (s *ranPduSession) completeSetup(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.setupFinished || s.released {
+		return
+	}
+	s.setupFinished = true
 	s.established = err == nil
 	// A repeated response must not block the NGAP dispatcher.
 	select {
 	case s.setupResult <- err:
 	default:
 	}
+}
+
+func (s *ranPduSession) beginSetup() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setupStarted = true
+}
+
+func (s *ranPduSession) claimSetup() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.setupStarted || s.setupClaimed || s.setupFinished || s.released {
+		return false
+	}
+	s.setupClaimed = true
+	return true
+}
+
+func (r *RanUe) cancel() {
+	r.stopOnce.Do(func() { close(r.done) })
 }
 
 func (r *RanUe) GetPduSession(sessionID uint8) *ranPduSession {
@@ -181,13 +211,13 @@ func NewRanUe(n1Conn net.Conn, ranUeNgapIdGenerator *RanUeNgapIdGenerator) *RanU
 		mobileIdentity5GS: &ie.MobileId5GS{},
 
 		n1Conn: n1Conn,
+		done:   make(chan struct{}),
 		pduSessions: map[uint8]*ranPduSession{
 			constant.PDU_SESSION_ID:  newRanPduSession(),
 			constant.PDU_SESSION_ID2: newRanPduSession(),
 		},
 
-		ueContextReleaseCompleteChan:           make(chan struct{}),
-		pduSessionModifyIndicationCompleteChan: make(chan struct{}),
+		ueContextReleaseCompleteChan: make(chan struct{}, 1),
 
 		nrdcIndicator:    false,
 		nrdcIndicatorMtx: sync.Mutex{},
@@ -201,8 +231,7 @@ func (r *RanUe) Release(ranUeNgapIdGenerator *RanUeNgapIdGenerator, teidGenerato
 			teidGenerator.ReleaseTeid(session.GetDlTeid())
 		}
 	}
-	close(r.ueContextReleaseCompleteChan)
-	close(r.pduSessionModifyIndicationCompleteChan)
+	// Dispatchers can still finish after cancellation; never close their channels.
 }
 
 func (r *RanUe) GetAmfUeId() int64 {
@@ -268,10 +297,6 @@ func (r *RanUe) SetDataPlaneAddress(dataPlaneAddress *net.UDPAddr) {
 
 func (r *RanUe) GetUeContextReleaseCompleteChan() chan struct{} {
 	return r.ueContextReleaseCompleteChan
-}
-
-func (r *RanUe) GetPduSessionModifyIndicationCompleteChan() chan struct{} {
-	return r.pduSessionModifyIndicationCompleteChan
 }
 
 func (r *RanUe) IsNrdcActivated() bool {

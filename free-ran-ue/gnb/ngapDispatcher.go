@@ -7,7 +7,6 @@ import (
 	"net"
 	"strings"
 
-	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 	"github.com/free5gc/ngap/aper"
 	"github.com/free5gc/ngap/ie"
 	"github.com/free5gc/ngap/message"
@@ -57,9 +56,6 @@ func (d *ngapDispatcher) dispatch(g *Gnb, ngapRaw []byte) {
 	case *message.UEContextReleaseCommand:
 		g.NgapLog.Debugln("Processing NGAP UE Context Release")
 		d.ueContextReleaseProcessor(g, msg)
-	case *message.PDUSessionResourceModifyConfirm:
-		g.NgapLog.Debugln("Processing NGAP PDU Session Resource Modify Indication")
-		d.pduSessionResourceModifyIndicationProcessor(g, msg, ngapRaw)
 	default:
 		g.NgapLog.Warnf("Unknown NGAP PDU message: %T", ngapMsg)
 	}
@@ -162,6 +158,13 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, msg *message.P
 		g.NgapLog.Errorf("Error pdu session resource setup: AMF UE ID mismatch")
 		return
 	}
+	ranUe.procedureMu.Lock()
+	defer ranUe.procedureMu.Unlock()
+	select {
+	case <-ranUe.done:
+		return
+	default:
+	}
 	if err := d.setupPduSessionResources(g, ranUe, msg); err != nil {
 		g.NgapLog.Errorf("Error pdu session resource setup: %v", err)
 	}
@@ -192,7 +195,7 @@ func (d *ngapDispatcher) setupPduSessionResources(g *Gnb, ranUe *RanUe, msg *mes
 		}
 		seen[sessionID] = true
 		session := ranUe.GetPduSession(sessionID)
-		if session == nil || (!session.isSecondary() && len(session.GetDlTeid()) != 4) || session.isEstablished() {
+		if session == nil || (!session.isSecondary() && len(session.GetDlTeid()) != 4) || !session.claimSetup() {
 			return fmt.Errorf("PDU session %d is not pending", sessionID)
 		}
 		sessions = append(sessions, session)
@@ -216,7 +219,7 @@ func (d *ngapDispatcher) setupPduSessionResources(g *Gnb, ranUe *RanUe, msg *mes
 				if transferIE.ULNGUUPTNLInformation == nil {
 					continue
 				}
-				if tunnel, ok := transferIE.ULNGUUPTNLInformation.Choice.(*ie.GTPTunnel); ok && tunnel.GTPTEID != nil {
+				if tunnel, ok := transferIE.ULNGUUPTNLInformation.Choice.(*ie.GTPTunnel); ok && tunnel != nil && tunnel.GTPTEID != nil {
 					ulTeid = tunnel.GTPTEID.Value
 				}
 			}
@@ -335,66 +338,8 @@ func (d *ngapDispatcher) ueContextReleaseProcessor(g *Gnb, msg *message.UEContex
 	g.NgapLog.Tracef("Sent %d bytes of ngap ue context release complete message to AMF", n)
 	g.NgapLog.Debugln("Send ngap ue context release complete message to AMF")
 
-	ranUe.GetUeContextReleaseCompleteChan() <- struct{}{}
-}
-
-func (d *ngapDispatcher) pduSessionResourceModifyIndicationProcessor(g *Gnb, msg *message.PDUSessionResourceModifyConfirm, ngapRaw []byte) {
-	if msg.AMFUENGAPID == nil || msg.RANUENGAPID == nil {
-		g.NgapLog.Errorf("Error pdu session resource modify indication: missing mandatory IE")
-		return
+	select {
+	case ranUe.GetUeContextReleaseCompleteChan() <- struct{}{}:
+	default:
 	}
-
-	amfUeNgapId := msg.AMFUENGAPID.Value
-	ranUeNgapId := msg.RANUENGAPID.Value
-
-	if msg.PDUSessionResourceFailedToModifyListModCfm != nil {
-		g.NgapLog.Errorf("ran ue with ranUeNgapId %d pdu session resource modify indication failed", ranUeNgapId)
-		return
-	}
-	if msg.PDUSessionResourceModifyListModCfm != nil {
-		g.NgapLog.Infof("ran ue with ranUeNgapId %d pdu session resource modify indication successful", ranUeNgapId)
-	}
-
-	ueValue, exist := g.ranUeConns.Load(ranUeNgapId)
-	if !exist {
-		g.NgapLog.Errorf("Error pdu session resource modify indication: Ran UE with ranUeNgapId %d not found", ranUeNgapId)
-		return
-	}
-	ranUe := ueValue.(*RanUe)
-
-	if ranUe.GetAmfUeId() != amfUeNgapId {
-		g.NgapLog.Errorf("Error pdu session resource modify indication: Ran UE with ranUeNgapId %d has amfUeNgapId %d, expected %d", ranUeNgapId, ranUe.GetAmfUeId(), amfUeNgapId)
-		return
-	}
-
-	// send confirm to Xm for update xnUE ULTEID
-	if !ranUe.IsNrdcActivated() {
-		if _, err := g.xnPduSessionResourceModifyConfirm(ranUe.GetMobileIdentityIMSI(), ngapRaw); err != nil {
-			g.XnLog.Errorf("Error xn pdu session resource modify confirm: %v", err)
-			return
-		}
-		g.XnLog.Debugln("XN PDU Session Resource Modify Confirm sent")
-	}
-
-	// send modify message to UE
-	modifyMessage := []byte(constant.UE_TUNNEL_UPDATE)
-
-	n, err := ranUe.GetN1Conn().Write(modifyMessage)
-	if err != nil {
-		g.NgapLog.Errorf("Error send modify message to UE: %v", err)
-		return
-	}
-	g.NgapLog.Tracef("Sent %d bytes of modify message to UE", n)
-	g.NgapLog.Debugln("Send Modify Message to UE")
-
-	// update ranUe NRDC status
-	if ranUe.IsNrdcActivated() {
-		ranUe.DeactivateNrdc()
-		g.NgapLog.Infof("UE %s NRDC deactivated", ranUe.GetMobileIdentityIMSI())
-	} else {
-		ranUe.ActivateNrdc()
-		g.NgapLog.Infof("UE %s NRDC activated", ranUe.GetMobileIdentityIMSI())
-	}
-
-	ranUe.GetPduSessionModifyIndicationCompleteChan() <- struct{}{}
 }

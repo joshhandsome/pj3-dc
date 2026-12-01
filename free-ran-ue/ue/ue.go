@@ -104,6 +104,7 @@ type Ue struct {
 	pduSessions        map[uint8]*pduSessionContext
 	dataPlaneCancel    context.CancelFunc
 	closeDataPlaneOnce sync.Once
+	controlReaderDone  chan struct{}
 
 	*logger.UeLogger
 }
@@ -214,6 +215,9 @@ func NewUe(config *model.UeConfig, logger *logger.UeLogger) *Ue {
 }
 
 func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) (err error) {
+	if err = u.validateSessionConfig(); err != nil {
+		return err
+	}
 	defer func() {
 		if err != nil {
 			u.closeDataPlane()
@@ -223,6 +227,9 @@ func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) (err error) {
 		}
 	}()
 	if err = u.connectToRanControlPlane(); err != nil {
+		return err
+	}
+	if err = u.ranControlPlaneConn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return err
 	}
 	if err = u.processUeRegistration(); err != nil {
@@ -237,8 +244,12 @@ func (u *Ue) Start(ctx context.Context, wg *sync.WaitGroup) (err error) {
 	if err = u.setupTunnelDevice(); err != nil {
 		return err
 	}
+	if err = u.ranControlPlaneConn.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
 	dataCtx, cancel := context.WithCancel(ctx)
 	u.dataPlaneCancel = cancel
+	u.controlReaderDone = make(chan struct{})
 	wg.Add(1)
 	go u.waitForRanMessage(dataCtx, wg)
 	u.startDataPlane(dataCtx, wg)
@@ -251,7 +262,13 @@ func (u *Ue) Stop() {
 		u.dataPlaneCancel()
 	}
 	u.closeDataPlane()
+	if u.controlReaderDone != nil {
+		<-u.controlReaderDone
+	}
 	if u.ranControlPlaneConn != nil {
+		if err := u.ranControlPlaneConn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			u.RanLog.Debugf("Set deregistration deadline: %v", err)
+		}
 		if err := u.processUeDeregistration(); err != nil {
 			u.UeLog.Errorf("Error processing UE deregistration: %v", err)
 		}
@@ -266,7 +283,7 @@ func (u *Ue) connectToRanControlPlane() error {
 
 	u.RanLog.Tracef("RAN control plane address: %s:%d", u.ranControlPlaneIp, u.ranControlPlanePort)
 
-	conn, err := util.TcpDialWithOptionalLocalAddress(u.ranControlPlaneIp, u.ranControlPlanePort, "")
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(u.ranControlPlaneIp, strconv.Itoa(u.ranControlPlanePort)), 5*time.Second)
 	if err != nil {
 		return err
 	}
@@ -489,6 +506,9 @@ func (u *Ue) processPduSessionsEstablishment() error {
 }
 
 func (u *Ue) processPduSessionEstablishment(sessionID uint8) error {
+	if err := u.ranControlPlaneConn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return err
+	}
 	if u.pduSessions[sessionID] == nil {
 		return fmt.Errorf("PDU session %d has no context", sessionID)
 	}
@@ -618,6 +638,9 @@ func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(sessionID 
 	case *message.PDUSessEstAccept:
 		if pduSessionEstablishmentAccept.PDUAddr != nil {
 			pduAddress := pduSessionEstablishmentAccept.PDUAddr.IPv4
+			if len(pduAddress) != 4 {
+				return fmt.Errorf("PDU session %d has no IPv4 address", sessionID)
+			}
 			session.pduSessionEstablishmentAccept.ueIp = fmt.Sprintf("%d.%d.%d.%d", pduAddress[0], pduAddress[1], pduAddress[2], pduAddress[3])
 		}
 		u.PduLog.Infof("PDU session UE IP: %s", session.pduSessionEstablishmentAccept.ueIp)
@@ -629,7 +652,7 @@ func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(sessionID 
 			}
 			session.pduSessionEstablishmentAccept.qosRule = qosRuleBytes
 		}
-		session.specifiedFlow = append(session.specifiedFlow, util.GetQosRule(session.pduSessionEstablishmentAccept.qosRule, u.UeLogger)...)
+		session.specifiedFlow = util.GetQosRule(session.pduSessionEstablishmentAccept.qosRule, u.UeLogger)
 		u.PduLog.Infof("PDU session QoS rule: %+v", session.specifiedFlow)
 
 		if pduSessionEstablishmentAccept.DNN != nil {
@@ -656,6 +679,7 @@ func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(sessionID 
 }
 
 func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
+	defer close(u.controlReaderDone)
 	u.RanLog.Infoln("Waiting for RAN message")
 
 	buffer := make([]byte, 1024)

@@ -5,9 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
-	"github.com/free5gc/ngap/aper"
 	"github.com/free5gc/ngap/ie"
 	"github.com/free5gc/ngap/message"
 )
@@ -60,41 +60,26 @@ func (x *XnPdu) Unmarshal(data []byte) error {
 
 func xnInterfaceProcessor(conn net.Conn, g *Gnb) {
 	defer func() { _ = conn.Close() }()
-	buffer := make([]byte, 4096)
-	n, err := conn.Read(buffer)
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return
+	}
+	pdu, err := readXnPdu(conn)
 	if err != nil {
-		g.XnLog.Warnf("Error reading XN packet: %v", err)
+		g.XnLog.Warnf("Read Xn request: %v", err)
 		return
 	}
-	g.XnLog.Tracef("Received %d bytes of XN packet: %+v", n, buffer[:n])
-	g.XnLog.Debugln("Receive XN packet")
-
-	xnPdu := XnPdu{}
-	if err := xnPdu.Unmarshal(buffer[:n]); err != nil {
-		g.XnLog.Errorf("Error unmarshal xn pdu: %v", err)
+	if g.handleXnRelease(conn, pdu) {
 		return
 	}
-	g.XnLog.Tracef("Received XN PDU: %+v", xnPdu)
-	g.XnLog.Debugln("Receive XN PDU")
-
-	ngapMsg, err := message.Parse(xnPdu.Data)
+	parsed, err := message.Parse(pdu.Data)
 	if err != nil {
-		g.XnLog.Warnf("Error decoding NGAP PDU: %v", err)
+		g.XnLog.Warnf("Decode Xn request: %v", err)
 		return
 	}
-
-	switch msg := ngapMsg.(type) {
-	case *message.PDUSessionResourceSetupRequest:
-		g.XnLog.Infoln("Processing NGAP PDU Session Resource Setup Request")
-		xnPduSessionResourceSetupProcessor(g, conn, xnPdu.Imsi, msg)
-	case *message.PDUSessionResourceModifyIndication:
-		g.XnLog.Infoln("Processing NGAP PDU Session Resource Modify Indication")
-		xnPduSessionResourceModifyIndicationProcessor(g, conn, xnPdu.Imsi, msg, xnPdu.Data)
-	case *message.PDUSessionResourceModifyConfirm:
-		g.XnLog.Infoln("Processing NGAP PDU Session Resource Modify Confirm")
-		xnPduSessionResourceModifyConfirmProcessor(g, conn, xnPdu.Imsi, msg)
-	default:
-		g.XnLog.Warnf("Unknown NGAP PDU message: %T", ngapMsg)
+	if request, ok := parsed.(*message.PDUSessionResourceSetupRequest); ok {
+		xnPduSessionResourceSetupProcessor(g, conn, pdu.Imsi, request)
+	} else {
+		g.XnLog.Warnf("Unsupported Xn message: %T", parsed)
 	}
 }
 
@@ -186,204 +171,11 @@ func setupXnSession(g *Gnb, conn net.Conn, imsi string, msg *message.PDUSessionR
 	if err != nil {
 		return err
 	}
-	response, err := NewXnPdu(imsi, raw).Marshal()
-	if err != nil {
-		return err
-	}
-	if _, err := conn.Write(response); err != nil {
+	if err := writeXnPdu(conn, NewXnPdu(imsi, raw)); err != nil {
 		return err
 	}
 	xnUe.completeSetup(nil)
 	success = true
 	g.XnLog.Infof("Delegated session %d for %s: UL TEID %x, DL TEID %x", key.id, key.imsi, ulTeid, dlTeid)
 	return nil
-}
-func xnPduSessionResourceModifyIndicationProcessor(g *Gnb, conn net.Conn, imsi string, msg *message.PDUSessionResourceModifyIndication, ngapRaw []byte) {
-	if xnReleaseUeProcessor(g, conn, imsi) {
-		g.XnLog.Infof("XnUe released for imsi: %s", imsi)
-
-		xnPdu := NewXnPdu(imsi, ngapRaw)
-		xnPduBytes, err := xnPdu.Marshal()
-		if err != nil {
-			g.XnLog.Warnf("Error marshal xn pdu: %v", err)
-			return
-		}
-
-		n, err := conn.Write(xnPduBytes)
-		if err != nil {
-			g.XnLog.Warnf("Error write ngap pdu: %v", err)
-			return
-		}
-		g.XnLog.Tracef("Sent %d bytes of NGAP PDU Session Resource Modify Indication to XN", n)
-		g.XnLog.Debugln("Send NGAP PDU Session Resource Modify Indication to XN")
-
-		return
-	}
-
-	if msg.PDUSessionResourceModifyListModInd == nil {
-		g.XnLog.Warnf("Error pdu session resource modify indication: missing mandatory IE")
-		return
-	}
-
-	itemIndex := -1
-	for i, item := range msg.PDUSessionResourceModifyListModInd.List {
-		if item.PDUSessionID != nil && item.PDUSessionID.Value == constant.PDU_SESSION_ID {
-			itemIndex = i
-			break
-		}
-	}
-	if itemIndex == -1 || msg.PDUSessionResourceModifyListModInd.List[itemIndex].PDUSessionResourceModifyIndicationTransfer == nil {
-		g.XnLog.Warnf("Error pdu session resource modify indication: pdu session %d not found", constant.PDU_SESSION_ID)
-		return
-	}
-
-	var pduSessionResourceModifyIndicationTransfer ie.PDUSessionResourceModifyIndicationTransfer
-	if err := ie.UnmarshalBinary(*msg.PDUSessionResourceModifyListModInd.List[itemIndex].PDUSessionResourceModifyIndicationTransfer, &pduSessionResourceModifyIndicationTransfer); err != nil {
-		g.XnLog.Warnf("Error unmarshal pdu session resource modify indication transfer: %v", err)
-		return
-	}
-	g.XnLog.Tracef("Get PDUSessionResourceModifyIndicationTransfer: %+v", pduSessionResourceModifyIndicationTransfer)
-
-	xnUe := NewXnUe(imsi, g.teidGenerator.AllocateTeid(), nil)
-	g.xnUeConns.Store(xnUe, struct{}{})
-	g.XnLog.Debugf("Allocated DLTEID for XnUe: %s", hex.EncodeToString(xnUe.GetDlTeid()))
-
-	// DC QoS Flow per TNL Information
-	dcQosFlowPerTNLInformationItem := buildDCQosFlowPerTNLInformationItem(xnUe.GetDlTeid(), g.ranN3Ip)
-
-	// Additional DL QoS Flow per TNL Information
-	pduSessionResourceModifyIndicationTransfer.AdditionalDLQosFlowPerTNLInformation = &ie.QosFlowPerTNLInformationList{
-		List: []ie.QosFlowPerTNLInformationItem{dcQosFlowPerTNLInformationItem},
-	}
-
-	pduSessionResourceModifyIndicationTransferMarshal, err := ie.MarshalBinary(&pduSessionResourceModifyIndicationTransfer)
-	if err != nil {
-		g.XnLog.Warnf("Error marshal pdu session resource modify indication transfer: %v", err)
-		return
-	}
-
-	transfer := aper.OctetString(pduSessionResourceModifyIndicationTransferMarshal)
-	msg.PDUSessionResourceModifyListModInd.List[itemIndex].PDUSessionResourceModifyIndicationTransfer = &transfer
-	g.XnLog.Tracef("Get PDUSessionResourceModifyIndicationTransfer: %+v", pduSessionResourceModifyIndicationTransfer)
-
-	ngapPdu, err := msg.MarshalBinary()
-	if err != nil {
-		g.XnLog.Warnf("Error encode ngap pdu: %v", err)
-		return
-	}
-
-	xnPdu := NewXnPdu(imsi, ngapPdu)
-	xnPduBytes, err := xnPdu.Marshal()
-	if err != nil {
-		g.XnLog.Warnf("Error marshal xn pdu: %v", err)
-		return
-	}
-
-	n, err := conn.Write(xnPduBytes)
-	if err != nil {
-		g.XnLog.Warnf("Error write ngap pdu: %v", err)
-		return
-	}
-	g.XnLog.Tracef("Sent %d bytes of NGAP PDU Session Resource Modify Indication to XN", n)
-	g.XnLog.Debugln("Send NGAP PDU Session Resource Modify Indication to XN")
-}
-
-func xnPduSessionResourceModifyConfirmProcessor(g *Gnb, conn net.Conn, imsi string, msg *message.PDUSessionResourceModifyConfirm) {
-	if msg.PDUSessionResourceModifyListModCfm == nil {
-		g.XnLog.Warnf("Error pdu session resource modify confirm: missing mandatory IE")
-		return
-	}
-
-	var pduSessionResourceModifyConfirmTransferRaw *aper.OctetString
-	for _, pduSessionResourceModifyItem := range msg.PDUSessionResourceModifyListModCfm.List {
-		if pduSessionResourceModifyItem.PDUSessionID != nil && pduSessionResourceModifyItem.PDUSessionID.Value == constant.PDU_SESSION_ID {
-			pduSessionResourceModifyConfirmTransferRaw = pduSessionResourceModifyItem.PDUSessionResourceModifyConfirmTransfer
-		}
-	}
-	if pduSessionResourceModifyConfirmTransferRaw == nil {
-		g.XnLog.Warnf("Error pdu session resource modify confirm: pdu session %d not found", constant.PDU_SESSION_ID)
-		return
-	}
-
-	pduSessionResourceModifyConfirmTransfer := ie.PDUSessionResourceModifyConfirmTransfer{}
-	if err := ie.UnmarshalBinary(*pduSessionResourceModifyConfirmTransferRaw, &pduSessionResourceModifyConfirmTransfer); err != nil {
-		g.XnLog.Warnf("Error unmarshal pdu session resource modify confirm transfer: %v", err)
-		return
-	}
-	g.XnLog.Tracef("Get PDUSessionResourceModifyConfirmTransfer: %+v", pduSessionResourceModifyConfirmTransfer)
-
-	var xnUe *XnUe
-
-	g.xnUeConns.Range(func(key, value interface{}) bool {
-		if key.(*XnUe).GetIMSI() == imsi {
-			xnUe = key.(*XnUe)
-			return false
-		}
-		return true
-	})
-
-	if xnUe == nil {
-		g.XnLog.Warnf("XnUe not found for imsi: %s", imsi)
-		return
-	}
-
-	if pduSessionResourceModifyConfirmTransfer.ULNGUUPTNLInformation != nil {
-		if gtpTunnel, ok := pduSessionResourceModifyConfirmTransfer.ULNGUUPTNLInformation.Choice.(*ie.GTPTunnel); ok && gtpTunnel.GTPTEID != nil {
-			xnUe.SetUlTeid(gtpTunnel.GTPTEID.Value)
-		}
-	}
-
-	xnPdu := NewXnPdu(imsi, []byte{})
-	xnPduBytes, err := xnPdu.Marshal()
-	if err != nil {
-		g.XnLog.Warnf("Error marshal xn pdu: %v", err)
-		return
-	}
-
-	n, err := conn.Write(xnPduBytes)
-	if err != nil {
-		g.XnLog.Warnf("Error write ngap pdu: %v", err)
-		return
-	}
-	g.XnLog.Tracef("Sent %d bytes of NGAP PDU Session Resource Modify Confirm to XN", n)
-	g.XnLog.Debugln("Send NGAP PDU Session Resource Modify Confirm to XN")
-
-	g.dlTeidToUe.Store(hex.EncodeToString(xnUe.GetDlTeid()), xnUe)
-	g.XnLog.Debugf("Stored XN UE %s with DL TEID %s to dlTeidToUe", xnUe.GetIMSI(), hex.EncodeToString(xnUe.GetDlTeid()))
-
-	g.imsiTodlTeidAndUeType.Store(imsi, dlTeidAndUeType{
-		dlTeid: xnUe.GetDlTeid(),
-		ueType: constant.UE_TYPE_XN,
-	})
-	g.XnLog.Debugf("Sent DL TEID %s to imsiTodlTeidAndUeType", hex.EncodeToString(xnUe.GetDlTeid()))
-}
-
-func xnReleaseUeProcessor(g *Gnb, conn net.Conn, imsi string) bool {
-	var xnUe *XnUe
-
-	g.xnUeConns.Range(func(key, value interface{}) bool {
-		if key.(*XnUe).GetIMSI() == imsi {
-			xnUe = key.(*XnUe)
-			return false
-		}
-		return true
-	})
-
-	if xnUe == nil {
-		return false
-	}
-
-	g.dlTeidToUe.Delete(hex.EncodeToString(xnUe.GetDlTeid()))
-	g.XnLog.Debugf("Deleted XN UE %s with DL TEID %s from dlTeidToUe", xnUe.GetIMSI(), hex.EncodeToString(xnUe.GetDlTeid()))
-
-	g.addressToUe.Delete(xnUe.GetDataPlaneAddress().String())
-	g.XnLog.Debugf("Deleted XN UE %s with data plane address %s from addressToUe", xnUe.GetIMSI(), xnUe.GetDataPlaneAddress().String())
-
-	xnUe.Release(g.teidGenerator)
-	g.XnLog.Debugf("Released XN UE %s with DL TEID %s", xnUe.GetIMSI(), hex.EncodeToString(xnUe.GetDlTeid()))
-
-	g.xnUeConns.Delete(xnUe)
-	g.XnLog.Debugf("Deleted XN UE %s from xnUeConns", xnUe.GetIMSI())
-
-	return true
 }

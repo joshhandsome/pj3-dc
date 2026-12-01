@@ -8,6 +8,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 	"github.com/free-ran-ue/util"
@@ -23,6 +24,28 @@ func nextTunnelName(name string) string {
 		return name + "1"
 	}
 	return name[:i] + strconv.Itoa(index+1)
+}
+
+func (u *Ue) validateSessionConfig() error {
+	validPort := func(port int) bool { return port > 0 && port <= 65535 }
+	if !validPort(u.ranDataPlanePort) {
+		return fmt.Errorf("invalid ranDataPlanePort")
+	}
+	if u.isNrdcEnabled() {
+		if net.ParseIP(u.nrdc.dcRanDataPlane.ip) == nil || !validPort(u.nrdc.dcRanDataPlane.port) {
+			return fmt.Errorf("DC requires a valid secondary RAN IP and port")
+		}
+	} else if !validPort(u.ranDataPlanePort2) || u.ranDataPlanePort == u.ranDataPlanePort2 {
+		return fmt.Errorf("single-RAN mode requires a distinct ranDataPlanePort2")
+	}
+	if !u.ignoreSetupTunnel {
+		for id, session := range u.pduSessions {
+			if len(session.ueTunnelDeviceName) == 0 || len(session.ueTunnelDeviceName) > 15 {
+				return fmt.Errorf("PDU session %d requires a TUN name of 1 to 15 bytes", id)
+			}
+		}
+	}
+	return nil
 }
 
 func (u *Ue) connectToRanDataPlane() error {
@@ -45,12 +68,35 @@ func (u *Ue) connectToRanDataPlane() error {
 		session.ranDataPlaneConn = conn
 		// The identity includes the session: IMSI alone cannot distinguish two TUNs.
 		hello := fmt.Sprintf("%s %s%s %d", constant.UE_DATA_PLANE_INITIAL_PACKET, constant.UE_IMSI_PREFIX, u.supi, id)
-		if _, err := conn.Write([]byte(hello)); err != nil {
+		if err := initializeSessionSocket(conn, hello, fmt.Sprintf("SESSION_READY %s%s %d", constant.UE_IMSI_PREFIX, u.supi, id)); err != nil {
 			return fmt.Errorf("initialize PDU session %d data plane: %w", id, err)
 		}
 		u.RanLog.Infof("PDU session %d data plane connected to %s:%d", id, ip, port)
 	}
 	return nil
+}
+
+func initializeSessionSocket(conn net.Conn, hello, expected string) error {
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	buffer := make([]byte, 256)
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+			return err
+		}
+		if _, err := conn.Write([]byte(hello)); err != nil {
+			return err
+		}
+		n, err := conn.Read(buffer)
+		if err == nil && string(buffer[:n]) == expected {
+			return nil
+		}
+		if err != nil {
+			if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+				return err
+			}
+		}
+	}
+	return fmt.Errorf("RAN did not acknowledge session socket binding")
 }
 
 func (u *Ue) setupTunnelDevice() error {
@@ -85,6 +131,9 @@ func (u *Ue) closeDataPlane() {
 				}
 			}
 			if session.ueTunnelDevice != nil {
+				if err := cleanupTunRouting(session.ueTunnelDeviceName); err != nil {
+					u.TunLog.Warnf("Clean up TUN routing: %v", err)
+				}
 				if err := session.ueTunnelDevice.Close(); err != nil {
 					u.TunLog.Debugf("Close TUN: %v", err)
 				}
@@ -105,13 +154,13 @@ func (u *Ue) startDataPlane(ctx context.Context, wg *sync.WaitGroup) {
 	}
 	for _, session := range u.pduSessions {
 		wg.Add(3)
-		go u.readSessionPackets(ctx, wg, session.ueTunnelDevice, session.readFromTun, true)
-		go u.readSessionPackets(ctx, wg, session.ranDataPlaneConn, session.readFromRan, false)
+		go u.readSessionPackets(ctx, wg, session.ueTunnelDevice, session.readFromTun)
+		go u.readSessionPackets(ctx, wg, session.ranDataPlaneConn, session.readFromRan)
 		go u.handleSessionDataPlane(ctx, wg, session)
 	}
 }
 
-func (u *Ue) readSessionPackets(ctx context.Context, wg *sync.WaitGroup, source io.Reader, packets chan<- []byte, fromTun bool) {
+func (u *Ue) readSessionPackets(ctx context.Context, wg *sync.WaitGroup, source io.Reader, packets chan<- []byte) {
 	defer wg.Done()
 	buffer := make([]byte, 65535)
 	for {
@@ -122,7 +171,7 @@ func (u *Ue) readSessionPackets(ctx context.Context, wg *sync.WaitGroup, source 
 			}
 			return
 		}
-		if n == 0 || (fromTun && buffer[0]>>4 != 4) {
+		if n < 20 || buffer[0]>>4 != 4 {
 			continue
 		}
 		packet := append([]byte(nil), buffer[:n]...)
