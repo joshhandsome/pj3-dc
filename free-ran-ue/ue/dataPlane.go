@@ -31,6 +31,9 @@ func (u *Ue) connectToRanDataPlane() error {
 		ip, port, localIP := u.ranDataPlaneIp, u.ranDataPlanePort, u.localDataPlaneIp
 		if id == constant.PDU_SESSION_ID2 {
 			port = u.ranDataPlanePort2
+			if u.isNrdcEnabled() {
+				ip, port, localIP = u.nrdc.dcRanDataPlane.ip, u.nrdc.dcRanDataPlane.port, u.nrdc.dcLocalDataPlaneIp
+			}
 		}
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("invalid data-plane port %d for PDU session %d", port, id)

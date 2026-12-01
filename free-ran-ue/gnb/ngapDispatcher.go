@@ -192,7 +192,7 @@ func (d *ngapDispatcher) setupPduSessionResources(g *Gnb, ranUe *RanUe, msg *mes
 		}
 		seen[sessionID] = true
 		session := ranUe.GetPduSession(sessionID)
-		if session == nil || len(session.GetDlTeid()) != 4 || session.isEstablished() {
+		if session == nil || (!session.isSecondary() && len(session.GetDlTeid()) != 4) || session.isEstablished() {
 			return fmt.Errorf("PDU session %d is not pending", sessionID)
 		}
 		sessions = append(sessions, session)
@@ -226,11 +226,10 @@ func (d *ngapDispatcher) setupPduSessionResources(g *Gnb, ranUe *RanUe, msg *mes
 		}
 		session.SetUlTeid(ulTeid)
 
-		// Keep the legacy additional-tunnel path on session 4 only. Xn currently
-		// indexes by IMSI, so forwarding session 5 here would overwrite its state.
-		addDcTunnel := sessionID == constant.PDU_SESSION_ID && ranUe.IsNrdcActivated()
-		var dcTunnel ie.QosFlowPerTNLInformationItem
-		if addDcTunnel {
+		var responseTransfer []byte
+		if session.isSecondary() {
+			// Session 5's ordinary N3 tunnel lives on the secondary RAN. Do not
+			// advertise it as an additional tunnel of session 4.
 			xnRequest := *msg
 			xnRequest.NASPDU = nil
 			xnRequest.PDUSessionResourceSetupListSUReq = &ie.PDUSessionResourceSetupListSUReq{
@@ -238,16 +237,32 @@ func (d *ngapDispatcher) setupPduSessionResources(g *Gnb, ranUe *RanUe, msg *mes
 			}
 			xnRaw, err := xnRequest.MarshalBinary()
 			if err != nil {
-				return fmt.Errorf("encode Xn setup for PDU session %d: %w", sessionID, err)
+				return fmt.Errorf("encode Xn setup: %w", err)
 			}
-			dcTunnel, err = g.xnPduSessionResourceSetupRequestTransfer(ranUe.GetMobileIdentityIMSI(), xnRaw)
+			dcTunnel, err := g.xnPduSessionResourceSetupRequestTransfer(ranUe.GetMobileIdentityIMSI(), xnRaw)
 			if err != nil {
 				return fmt.Errorf("Xn setup for PDU session %d: %w", sessionID, err)
 			}
-		}
-		responseTransfer, err := getPduSessionResourceSetupResponseTransfer(session.GetDlTeid(), g.ranN3Ip, 1, addDcTunnel, dcTunnel)
-		if err != nil {
-			return fmt.Errorf("encode PDU session %d setup response transfer: %w", sessionID, err)
+			info := dcTunnel.QosFlowPerTNLInformation
+			if info == nil || info.UPTransportLayerInformation == nil {
+				return errors.New("secondary RAN returned no downlink tunnel")
+			}
+			tunnel, ok := info.UPTransportLayerInformation.Choice.(*ie.GTPTunnel)
+			if !ok || tunnel == nil || tunnel.GTPTEID == nil || len(tunnel.GTPTEID.Value) != 4 || tunnel.TransportLayerAddress == nil {
+				return errors.New("secondary RAN returned an invalid downlink tunnel")
+			}
+			session.SetDlTeid(tunnel.GTPTEID.Value)
+			responseTransfer, err = ie.MarshalBinary(&ie.PDUSessionResourceSetupResponseTransfer{
+				DLQosFlowPerTNLInformation: info,
+			})
+			if err != nil {
+				return fmt.Errorf("encode secondary setup response: %w", err)
+			}
+		} else {
+			responseTransfer, err = getPduSessionResourceSetupResponseTransfer(session.GetDlTeid(), g.ranN3Ip, 1, false, ie.QosFlowPerTNLInformationItem{})
+			if err != nil {
+				return fmt.Errorf("encode PDU session %d setup response: %w", sessionID, err)
+			}
 		}
 		encodedTransfer := aper.OctetString(responseTransfer)
 		responses = append(responses, ie.PDUSessionResourceSetupItemSURes{

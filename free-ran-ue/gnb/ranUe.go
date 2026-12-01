@@ -68,6 +68,7 @@ type ranPduSession struct {
 	dataPlaneAddress *net.UDPAddr
 	dataPlaneServer  *net.UDPConn
 	established      bool
+	secondary        bool
 	setupResult      chan error
 }
 
@@ -115,6 +116,18 @@ func (s *ranPduSession) GetDataPlaneServer() *net.UDPConn {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.dataPlaneServer
+}
+
+func (s *ranPduSession) isSecondary() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.secondary
+}
+
+func (s *ranPduSession) setSecondary(secondary bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.secondary = secondary
 }
 
 func (s *ranPduSession) SetDataPlaneServer(server *net.UDPConn) {
@@ -184,7 +197,9 @@ func NewRanUe(n1Conn net.Conn, ranUeNgapIdGenerator *RanUeNgapIdGenerator) *RanU
 func (r *RanUe) Release(ranUeNgapIdGenerator *RanUeNgapIdGenerator, teidGenerator *TeidGenerator) {
 	ranUeNgapIdGenerator.ReleaseRanUeId(r.ranUeNgapId)
 	for _, session := range r.pduSessions {
-		teidGenerator.ReleaseTeid(session.GetDlTeid())
+		if !session.isSecondary() {
+			teidGenerator.ReleaseTeid(session.GetDlTeid())
+		}
 	}
 	close(r.ueContextReleaseCompleteChan)
 	close(r.pduSessionModifyIndicationCompleteChan)

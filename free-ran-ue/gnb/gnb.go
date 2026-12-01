@@ -515,18 +515,21 @@ func (g *Gnb) setupN1(ranUe *RanUe) error {
 	// Match the UE's sequential setup exchanges on the shared NAS connection.
 	for _, sessionID := range []uint8{constant.PDU_SESSION_ID, constant.PDU_SESSION_ID2} {
 		session := ranUe.GetPduSession(sessionID)
-		session.SetDlTeid(g.teidGenerator.AllocateTeid())
-		if len(session.GetDlTeid()) != 4 {
-			return fmt.Errorf("cannot allocate DL TEID for PDU session %d", sessionID)
+		session.setSecondary(sessionID == constant.PDU_SESSION_ID2 && ranUe.IsNrdcActivated())
+		if !session.isSecondary() {
+			session.SetDlTeid(g.teidGenerator.AllocateTeid())
+			if len(session.GetDlTeid()) != 4 {
+				return fmt.Errorf("cannot allocate DL TEID for PDU session %d", sessionID)
+			}
+			server := g.ranDataPlaneServer
+			if sessionID == constant.PDU_SESSION_ID2 {
+				server = g.ranDataPlaneServer2
+			}
+			if server == nil {
+				return fmt.Errorf("no data-plane listener for PDU session %d", sessionID)
+			}
+			g.registerDataPlaneSession(sessionKey{ranUe.GetMobileIdentityIMSI(), sessionID}, session, server)
 		}
-		server := g.ranDataPlaneServer
-		if sessionID == constant.PDU_SESSION_ID2 {
-			server = g.ranDataPlaneServer2
-		}
-		if server == nil {
-			return fmt.Errorf("no data-plane listener for PDU session %d", sessionID)
-		}
-		g.registerDataPlaneSession(sessionKey{ranUe.GetMobileIdentityIMSI(), sessionID}, session, server)
 		if err := g.processUePduSessionEstablishment(ranUe, sessionID); err != nil {
 			return err
 		}
@@ -1143,6 +1146,12 @@ func (g *Gnb) handleConsoleGnbUeNrdcModify(c *gin.Context) {
 		g.ApiLog.Warnf("UE %s not found", request.Imsi)
 		c.JSON(http.StatusNotFound, consoleModel.ConsoleGnbUeNrdcModifyResponse{
 			Message: fmt.Sprintf("UE %s not found", request.Imsi),
+		})
+		return
+	}
+	if len(ranUe.pduSessions) > 1 {
+		c.JSON(http.StatusConflict, consoleModel.ConsoleGnbUeNrdcModifyResponse{
+			Message: "Dual-session routing is selected at startup; restart the UE with the desired static DC configuration",
 		})
 		return
 	}
