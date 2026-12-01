@@ -154,6 +154,14 @@ func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeid
 	}
 
 	switch u := ue.(type) {
+	case *ranPduSession:
+		address, server := u.GetDataPlaneAddress(), u.GetDataPlaneServer()
+		if address == nil || server == nil {
+			return
+		}
+		if _, err := server.WriteToUDP(payload, address); err != nil {
+			gnbLogger.GtpLog.Warnf("Write GTP payload to session: %v", err)
+		}
 	case *RanUe:
 		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetMobileIdentityIMSI(), teid)
 		dataPlaneAddress := u.GetDataPlaneAddress()

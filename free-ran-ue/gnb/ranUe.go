@@ -66,6 +66,7 @@ type ranPduSession struct {
 	ulTeid           []byte
 	dlTeid           []byte
 	dataPlaneAddress *net.UDPAddr
+	dataPlaneServer  *net.UDPConn
 	established      bool
 	setupResult      chan error
 }
@@ -108,6 +109,18 @@ func (s *ranPduSession) SetDataPlaneAddress(address *net.UDPAddr) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dataPlaneAddress = address
+}
+
+func (s *ranPduSession) GetDataPlaneServer() *net.UDPConn {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dataPlaneServer
+}
+
+func (s *ranPduSession) SetDataPlaneServer(server *net.UDPConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dataPlaneServer = server
 }
 
 func (s *ranPduSession) completeSetup(err error) {
