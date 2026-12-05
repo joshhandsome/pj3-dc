@@ -37,8 +37,16 @@ func TestNewUeSessionStateIsolation(t *testing.T) {
 	second.qosRule = []byte{2}
 	second.qosRule[0] = 3
 	conn, peer := net.Pipe()
-	defer conn.Close()
-	defer peer.Close()
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("close connection: %v", err)
+		}
+	}()
+	defer func() {
+		if err := peer.Close(); err != nil {
+			t.Errorf("close peer: %v", err)
+		}
+	}()
 	second.ranDataPlaneConn = conn
 	second.readFromTun = make(chan []byte, 1)
 	second.readFromTun <- []byte{42}

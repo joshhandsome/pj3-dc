@@ -20,7 +20,7 @@ func writeXnPdu(conn net.Conn, pdu *XnPdu) error {
 		return err
 	}
 	if len(raw) > 65535 {
-		return fmt.Errorf("Xn message too large")
+		return fmt.Errorf("xn message too large")
 	}
 	header := make([]byte, 4)
 	binary.BigEndian.PutUint32(header, uint32(len(raw)))
@@ -75,7 +75,7 @@ func (g *Gnb) exchangeXn(imsi string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	if pdu.Imsi != imsi {
-		return nil, fmt.Errorf("Xn response IMSI mismatch")
+		return nil, fmt.Errorf("xn response IMSI mismatch")
 	}
 	return pdu.Data, nil
 }

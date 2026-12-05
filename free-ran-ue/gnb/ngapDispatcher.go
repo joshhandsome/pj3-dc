@@ -244,7 +244,7 @@ func (d *ngapDispatcher) setupPduSessionResources(g *Gnb, ranUe *RanUe, msg *mes
 			}
 			dcTunnel, err := g.xnPduSessionResourceSetupRequestTransfer(ranUe.GetMobileIdentityIMSI(), xnRaw)
 			if err != nil {
-				return fmt.Errorf("Xn setup for PDU session %d: %w", sessionID, err)
+				return fmt.Errorf("xn setup for PDU session %d: %w", sessionID, err)
 			}
 			info := dcTunnel.QosFlowPerTNLInformation
 			if info == nil || info.UPTransportLayerInformation == nil {

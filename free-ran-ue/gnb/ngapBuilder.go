@@ -299,26 +299,3 @@ func buildPDUSessionResourceModifyIndicationTransfer(dlTeid []byte, ranN3Ip stri
 		},
 	}
 }
-
-func buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pduSessionId int64, pduSessionResourceModifyIndicationTransferMessage []byte) *message.PDUSessionResourceModifyIndication {
-	transfer := aper.OctetString(pduSessionResourceModifyIndicationTransferMessage)
-
-	return &message.PDUSessionResourceModifyIndication{
-		AMFUENGAPID: &ie.AMFUENGAPID{
-			Value: amfUeNgapId,
-		},
-		RANUENGAPID: &ie.RANUENGAPID{
-			Value: ranUeNgapId,
-		},
-		PDUSessionResourceModifyListModInd: &ie.PDUSessionResourceModifyListModInd{
-			List: []ie.PDUSessionResourceModifyItemModInd{
-				{
-					PDUSessionID: &ie.PDUSessionID{
-						Value: pduSessionId,
-					},
-					PDUSessionResourceModifyIndicationTransfer: &transfer,
-				},
-			},
-		},
-	}
-}

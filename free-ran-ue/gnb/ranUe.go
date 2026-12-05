@@ -253,7 +253,7 @@ func (r *RanUe) GetMobileIdentityIMSI() string {
 	return fmt.Sprintf("%s%s%s%s", constant.UE_IMSI_PREFIX, parts[2], parts[3], parts[7])
 }
 
-// Legacy data-plane callers still use the first session. Session-aware control
+// GetUlTeid returns the first session's UL TEID for legacy callers. Session-aware control
 // procedures must select a context with GetPduSession instead.
 func (r *RanUe) GetUlTeid() []byte {
 	return r.pduSessions[constant.PDU_SESSION_ID].GetUlTeid()
