@@ -121,7 +121,7 @@ func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDat
 }
 
 // format GTP packet and write to gtpChannel
-func formatGtpPacketAndWriteToGtpChannel(teid []byte, packet []byte, gtpChannel chan []byte, gnbLogger *logger.GnbLogger) {
+func formatGtpPacket(teid []byte, packet []byte) []byte {
 	gtpHeader := make([]byte, 12)
 
 	gtpHeader[0] = 0x32
@@ -130,12 +130,7 @@ func formatGtpPacketAndWriteToGtpChannel(teid []byte, packet []byte, gtpChannel 
 	copy(gtpHeader[4:], teid)
 	gtpHeader[8], gtpHeader[9], gtpHeader[10], gtpHeader[11] = 0x00, 0x00, 0x00, 0x00
 
-	gtpPacket := append(gtpHeader, packet...)
-	gnbLogger.GtpLog.Tracef("Formatted GTP packet: %+v", gtpPacket)
-
-	gtpChannel <- gtpPacket
-	gnbLogger.GtpLog.Tracef("Wrote %d bytes of GTP packet to gtpChannel", len(gtpPacket))
-	gnbLogger.GtpLog.Debugln("Wrote GTP packet to gtpChannel")
+	return append(gtpHeader, packet...)
 }
 
 // forward packet to UE according to the GTP header's TEID
@@ -153,74 +148,53 @@ func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeid
 		return
 	}
 
-	switch u := ue.(type) {
-	case *RanUe:
-		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetMobileIdentityIMSI(), teid)
-		dataPlaneAddress := u.GetDataPlaneAddress()
-		if dataPlaneAddress == nil {
-			gnbLogger.GtpLog.Warnf("RAN UE %s data plane address not set yet, dropping packet", u.GetMobileIdentityIMSI())
-			return
-		}
-		n, err := ranDataPlaneServer.WriteToUDP(payload, dataPlaneAddress)
-		if err != nil {
-			gnbLogger.GtpLog.Warnf("Error writing GTP packet to RAN UE: %v", err)
-			return
-		}
-		gnbLogger.GtpLog.Tracef("Forwarded %d bytes of GTP packet to RAN UE", n)
-		gnbLogger.GtpLog.Debugln("Forwarded GTP packet to RAN UE")
-	case *XnUe:
-		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetIMSI(), teid)
-		dataPlaneAddress := u.GetDataPlaneAddress()
-		if dataPlaneAddress == nil {
-			gnbLogger.GtpLog.Warnf("XN UE %s data plane address not set yet, dropping packet", u.GetIMSI())
-			return
-		}
-		n, err := ranDataPlaneServer.WriteToUDP(payload, dataPlaneAddress)
-		if err != nil {
-			gnbLogger.GtpLog.Warnf("Error writing GTP packet to XN UE: %v", err)
-			return
-		}
-		gnbLogger.GtpLog.Tracef("Forwarded %d bytes of GTP packet to XN UE", n)
-		gnbLogger.GtpLog.Debugln("Forwarded GTP packet to XN UE")
+	session, ok := ue.(*ranPduSession)
+	if !ok {
+		return
+	}
+	session.mu.RLock()
+	defer session.mu.RUnlock()
+	if session.released || session.dataPlaneAddress == nil || session.dataPlaneServer == nil {
+		return
+	}
+	if _, err := session.dataPlaneServer.WriteToUDP(payload, session.dataPlaneAddress); err != nil {
+		gnbLogger.GtpLog.Warnf("Write GTP payload to session: %v", err)
 	}
 }
 
 // parse GTP packet, will return the TEID and payload
-func parseGtpPacket(gtpPacket []byte) (string, []byte, error) {
-	basicHeader, headerLength := gtpPacket[:8], 8
-
-	isNextExtensionHeader, isSequenceNumber, isNPDUNumber := false, false, false
-
-	if basicHeader[0]&constant.IS_NEXT_EXTENSION_HEADER != 0 {
-		isNextExtensionHeader = true
+func parseGtpPacket(packet []byte) (string, []byte, error) {
+	if len(packet) < 8 {
+		return "", nil, fmt.Errorf("short GTP header")
 	}
-
-	if basicHeader[0]&constant.IS_SEQUENCE_NUMBER != 0 {
-		isSequenceNumber = true
+	if packet[0]>>5 != 1 || packet[1] != 0xff {
+		return "", nil, fmt.Errorf("not a GTPv1 user-data packet")
 	}
-
-	if basicHeader[0]&constant.IS_N_PDU_NUMBER != 0 {
-		isNPDUNumber = true
+	end := 8 + int(binary.BigEndian.Uint16(packet[2:4]))
+	if end > len(packet) {
+		return "", nil, fmt.Errorf("truncated GTP payload")
 	}
-
-	if isNextExtensionHeader || isSequenceNumber || isNPDUNumber {
-		headerLength += 3
-	}
-
-	if !isNextExtensionHeader {
-		return hex.EncodeToString(basicHeader[4:]), gtpPacket[headerLength:], nil
-	}
-
-	for {
-		switch gtpPacket[headerLength] {
-		case constant.NEXT_EXTENSION_HEADER_TYPE_NO_MORE_EXTENSION_HEADERS:
-			headerLength += 1
-			return hex.EncodeToString(basicHeader[4:]), gtpPacket[headerLength:], nil
-		case constant.NEXT_EXTENSION_HEADER_TYPE_PDU_SESSION_CONTAINER:
-			extensionHeaderLength := gtpPacket[headerLength+1]
-			headerLength += 2 + int(extensionHeaderLength)*constant.NEXT_EXTENSION_HEADER_TYPE_PDU_SESSION_CONTAINER_LENGTH
-		default:
-			return "", nil, fmt.Errorf("unknown GTP extension header type: %d", gtpPacket[headerLength])
+	offset := 8
+	if packet[0]&0x07 != 0 {
+		// E, S or PN implies all four optional header bytes, including next type.
+		if end < 12 {
+			return "", nil, fmt.Errorf("short optional GTP header")
+		}
+		offset = 12
+		if packet[0]&constant.IS_NEXT_EXTENSION_HEADER != 0 {
+			nextType := packet[11]
+			for nextType != 0 {
+				if offset >= end {
+					return "", nil, fmt.Errorf("missing GTP extension header")
+				}
+				size := int(packet[offset]) * 4
+				if size < 4 || offset+size > end {
+					return "", nil, fmt.Errorf("invalid GTP extension length")
+				}
+				nextType = packet[offset+size-1]
+				offset += size
+			}
 		}
 	}
+	return hex.EncodeToString(packet[4:8]), packet[offset:end], nil
 }

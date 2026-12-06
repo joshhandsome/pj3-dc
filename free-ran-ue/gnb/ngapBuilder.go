@@ -222,6 +222,15 @@ func getPduSessionResourceSetupResponseTransfer(dlTeid []byte, ranN3Ip string, q
 func buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId int64, pduSessionResourceSetupResponseTransferMessage []byte) *message.PDUSessionResourceSetupResponse {
 	transfer := aper.OctetString(pduSessionResourceSetupResponseTransferMessage)
 
+	return buildPduSessionResourceSetupResponseItems(amfUeNgapId, ranUeNgapId, []ie.PDUSessionResourceSetupItemSURes{
+		{
+			PDUSessionID:                            &ie.PDUSessionID{Value: pduSessionId},
+			PDUSessionResourceSetupResponseTransfer: &transfer,
+		},
+	})
+}
+
+func buildPduSessionResourceSetupResponseItems(amfUeNgapId, ranUeNgapId int64, items []ie.PDUSessionResourceSetupItemSURes) *message.PDUSessionResourceSetupResponse {
 	return &message.PDUSessionResourceSetupResponse{
 		AMFUENGAPID: &ie.AMFUENGAPID{
 			Value: amfUeNgapId,
@@ -230,20 +239,9 @@ func buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId
 			Value: ranUeNgapId,
 		},
 		PDUSessionResourceSetupListSURes: &ie.PDUSessionResourceSetupListSURes{
-			List: []ie.PDUSessionResourceSetupItemSURes{
-				{
-					PDUSessionID: &ie.PDUSessionID{
-						Value: pduSessionId,
-					},
-					PDUSessionResourceSetupResponseTransfer: &transfer,
-				},
-			},
+			List: items,
 		},
 	}
-}
-
-func getPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId int64, pduSessionResourceSetupResponseTransferMessage []byte) ([]byte, error) {
-	return buildPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId, pduSessionResourceSetupResponseTransferMessage).MarshalBinary()
 }
 
 func buildNgapUeContextReleaseCompleteMessage(amfUeNgapId, ranUeNgapId int64, pduSessionIdList []int64, plmnId ie.PLMNIdentity, tai ie.TAI, gnbId []byte) *message.UEContextReleaseComplete {
@@ -300,40 +298,4 @@ func buildPDUSessionResourceModifyIndicationTransfer(dlTeid []byte, ranN3Ip stri
 			},
 		},
 	}
-}
-
-func getPDUSessionResourceModifyIndicationTransfer(dlTeid []byte, ranN3Ip string, qosId int64) ([]byte, error) {
-	transferMessage := buildPDUSessionResourceModifyIndicationTransfer(dlTeid, ranN3Ip, qosId)
-	encodedTransferMessage, err := ie.MarshalBinary(&transferMessage)
-	if err != nil {
-		return nil, fmt.Errorf("error marshal pdu session resource modify indication transfer message: %v", err)
-	}
-	return encodedTransferMessage, nil
-}
-
-func buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pduSessionId int64, pduSessionResourceModifyIndicationTransferMessage []byte) *message.PDUSessionResourceModifyIndication {
-	transfer := aper.OctetString(pduSessionResourceModifyIndicationTransferMessage)
-
-	return &message.PDUSessionResourceModifyIndication{
-		AMFUENGAPID: &ie.AMFUENGAPID{
-			Value: amfUeNgapId,
-		},
-		RANUENGAPID: &ie.RANUENGAPID{
-			Value: ranUeNgapId,
-		},
-		PDUSessionResourceModifyListModInd: &ie.PDUSessionResourceModifyListModInd{
-			List: []ie.PDUSessionResourceModifyItemModInd{
-				{
-					PDUSessionID: &ie.PDUSessionID{
-						Value: pduSessionId,
-					},
-					PDUSessionResourceModifyIndicationTransfer: &transfer,
-				},
-			},
-		},
-	}
-}
-
-func getPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pduSessionId int64, pduSessionResourceModifyIndicationTransferMessage []byte) ([]byte, error) {
-	return buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId, pduSessionId, pduSessionResourceModifyIndicationTransferMessage).MarshalBinary()
 }

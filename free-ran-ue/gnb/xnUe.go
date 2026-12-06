@@ -2,52 +2,26 @@ package gnb
 
 import (
 	"net"
+
+	"github.com/free-ran-ue/free-ran-ue/v2/constant"
 )
 
+// XnUe owns a single session delegated to this RAN by its master.
 type XnUe struct {
-	imsi string
-
-	ulTeid []byte
-	dlTeid []byte
-
-	dataPlaneAddress *net.UDPAddr
+	imsi      string
+	sessionID uint8
+	*ranPduSession
 }
 
-func NewXnUe(imsi string, dlTeid []byte, dataPlaneAddress *net.UDPAddr) *XnUe {
-	return &XnUe{
-		imsi: imsi,
-
-		ulTeid: []byte{},
-		dlTeid: dlTeid,
-
-		dataPlaneAddress: dataPlaneAddress,
-	}
+func NewXnUe(imsi string, dlTeid []byte, address *net.UDPAddr) *XnUe {
+	session := newRanPduSession()
+	session.SetDlTeid(dlTeid)
+	session.SetDataPlaneAddress(address)
+	return &XnUe{imsi: imsi, sessionID: constant.PDU_SESSION_ID, ranPduSession: session}
 }
 
-func (x *XnUe) Release(teidGenerator *TeidGenerator) {
-	teidGenerator.ReleaseTeid(x.dlTeid)
+func (x *XnUe) Release(generator *TeidGenerator) {
+	generator.ReleaseTeid(x.GetDlTeid())
 }
 
-func (x *XnUe) GetIMSI() string {
-	return x.imsi
-}
-
-func (x *XnUe) GetUlTeid() []byte {
-	return x.ulTeid
-}
-
-func (x *XnUe) GetDlTeid() []byte {
-	return x.dlTeid
-}
-
-func (x *XnUe) GetDataPlaneAddress() *net.UDPAddr {
-	return x.dataPlaneAddress
-}
-
-func (x *XnUe) SetUlTeid(ulTeid []byte) {
-	x.ulTeid = ulTeid
-}
-
-func (x *XnUe) SetDataPlaneAddress(dataPlaneAddress *net.UDPAddr) {
-	x.dataPlaneAddress = dataPlaneAddress
-}
+func (x *XnUe) GetIMSI() string { return x.imsi }
